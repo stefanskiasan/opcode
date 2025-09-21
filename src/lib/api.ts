@@ -544,6 +544,19 @@ export const api = {
   },
 
   /**
+   * Synchronize all agents to .claude/agents directory
+   * @returns Promise resolving to the number of synced agents
+   */
+  async syncAgentsToClaudeDirectory(): Promise<number> {
+    try {
+      return await invoke<number>('sync_agents_to_claude_directory');
+    } catch (error) {
+      console.error("Failed to sync agents to .claude/agents directory:", error);
+      throw error;
+    }
+  },
+
+  /**
    * Reads the Claude settings file
    * @returns Promise resolving to the settings object
    */
@@ -799,6 +812,20 @@ export const api = {
       return await invoke<string>('export_agent', { id });
     } catch (error) {
       console.error("Failed to export agent:", error);
+      throw error;
+    }
+  },
+
+  /**
+   * Exports an agent as Markdown file to ~/.claude/agents directory
+   * @param id - The agent ID to export
+   * @returns Promise resolving to the file path where the agent was saved
+   */
+  async exportAgentToClaudeFolder(id: number): Promise<string> {
+    try {
+      return await invoke<string>('export_agent_to_claude_folder', { id });
+    } catch (error) {
+      console.error("Failed to export agent to Claude folder:", error);
       throw error;
     }
   },

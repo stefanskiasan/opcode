@@ -226,20 +226,34 @@ export const CCAgents: React.FC<CCAgentsProps> = ({ onBack, className }) => {
           extensions: ['opcode.json', 'json']
         }]
       });
-      
+
       if (!filePath) {
         // User cancelled the dialog
         return;
       }
-      
+
       // Import the agent from the selected file
       await api.importAgentFromFile(filePath as string);
-      
+
       setToast({ message: "Agent imported successfully", type: "success" });
       await loadAgents();
     } catch (err) {
       console.error("Failed to import agent:", err);
       const errorMessage = err instanceof Error ? err.message : "Failed to import agent";
+      setToast({ message: errorMessage, type: "error" });
+    }
+  };
+
+  const handleSyncToClaudeDirectory = async () => {
+    try {
+      const syncedCount = await api.syncAgentsToClaudeDirectory();
+      setToast({
+        message: `Synchronized ${syncedCount} agent${syncedCount !== 1 ? 's' : ''} to .claude/agents directory`,
+        type: "success"
+      });
+    } catch (err) {
+      console.error("Failed to sync agents:", err);
+      const errorMessage = err instanceof Error ? err.message : "Failed to sync agents to .claude/agents directory";
       setToast({ message: errorMessage, type: "error" });
     }
   };
@@ -335,6 +349,10 @@ export const CCAgents: React.FC<CCAgentsProps> = ({ onBack, className }) => {
                   <DropdownMenuItem onClick={() => setShowGitHubBrowser(true)}>
                     <Globe className="h-4 w-4 mr-2" />
                     From GitHub
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onClick={handleSyncToClaudeDirectory}>
+                    <Upload className="h-4 w-4 mr-2" />
+                    Sync to .claude/agents
                   </DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>

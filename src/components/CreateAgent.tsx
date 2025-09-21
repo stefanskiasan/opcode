@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { motion } from "framer-motion";
-import { ArrowLeft, Save, Loader2, ChevronDown, Zap, AlertCircle } from "lucide-react";
+import { ArrowLeft, Save, Loader2, ChevronDown, Zap, AlertCircle, FileDown } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -50,6 +50,7 @@ export const CreateAgent: React.FC<CreateAgentProps> = ({
   const [defaultTask, setDefaultTask] = useState(agent?.default_task || "");
   const [model, setModel] = useState(agent?.model || "sonnet");
   const [saving, setSaving] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<{ message: string; type: "success" | "error" } | null>(null);
   const [showIconPicker, setShowIconPicker] = useState(false);
@@ -103,6 +104,34 @@ export const CreateAgent: React.FC<CreateAgentProps> = ({
     }
   };
 
+  const handleExportToClaudeFolder = async () => {
+    if (!isEditMode || !agent?.id) {
+      setError("Can only export saved agents");
+      return;
+    }
+
+    try {
+      setExporting(true);
+      setError(null);
+
+      const filePath = await api.exportAgentToClaudeFolder(agent.id);
+
+      setToast({
+        message: `Agent exported to ${filePath}`,
+        type: "success"
+      });
+    } catch (err) {
+      console.error("Failed to export agent to Claude folder:", err);
+      setError("Failed to export agent to Claude folder");
+      setToast({
+        message: "Failed to export agent to Claude folder",
+        type: "error"
+      });
+    } finally {
+      setExporting(false);
+    }
+  };
+
   const handleBack = () => {
     if ((name !== (agent?.name || "") || 
          selectedIcon !== (agent?.icon || "bot") || 
@@ -150,29 +179,58 @@ export const CreateAgent: React.FC<CreateAgentProps> = ({
                 </p>
               </div>
             </div>
-            
-            <motion.div
-              whileTap={{ scale: 0.97 }}
-              transition={{ duration: 0.15 }}
-            >
-              <Button
-                onClick={handleSave}
-                disabled={saving || !name.trim() || !systemPrompt.trim()}
-                size="default"
+
+            <div className="flex items-center gap-2">
+              {/* Export Button - Only show in edit mode */}
+              {isEditMode && agent?.id && (
+                <motion.div
+                  whileTap={{ scale: 0.97 }}
+                  transition={{ duration: 0.15 }}
+                >
+                  <Button
+                    onClick={handleExportToClaudeFolder}
+                    disabled={exporting}
+                    variant="outline"
+                    size="default"
+                  >
+                    {exporting ? (
+                      <>
+                        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                        Exporting...
+                      </>
+                    ) : (
+                      <>
+                        <FileDown className="mr-2 h-4 w-4" />
+                        Export to .claude
+                      </>
+                    )}
+                  </Button>
+                </motion.div>
+              )}
+
+              <motion.div
+                whileTap={{ scale: 0.97 }}
+                transition={{ duration: 0.15 }}
               >
-                {saving ? (
-                  <>
-                    <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                    Saving...
-                  </>
-                ) : (
-                  <>
-                    <Save className="mr-2 h-4 w-4" />
-                    Save Agent
-                  </>
-                )}
-              </Button>
-            </motion.div>
+                <Button
+                  onClick={handleSave}
+                  disabled={saving || !name.trim() || !systemPrompt.trim()}
+                  size="default"
+                >
+                  {saving ? (
+                    <>
+                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                      Saving...
+                    </>
+                  ) : (
+                    <>
+                      <Save className="mr-2 h-4 w-4" />
+                      Save Agent
+                    </>
+                  )}
+                </Button>
+              </motion.div>
+            </div>
           </div>
         </div>
         

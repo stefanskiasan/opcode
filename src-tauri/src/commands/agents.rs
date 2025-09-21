@@ -13,6 +13,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 // Sidecar support removed; using system binary execution only
 use tokio::io::{AsyncBufReadExt, BufReader as TokioBufReader};
 use tokio::process::Command;
+use std::path::Path;
 
 /// Finds the full path to the claude binary
 /// This is necessary because macOS apps have a limited PATH environment
@@ -94,6 +95,116 @@ pub struct AgentData {
 
 /// Database connection state
 pub struct AgentDb(pub Mutex<Connection>);
+
+/// Helper function to create a safe filename from agent name
+fn sanitize_filename(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c => c,
+        })
+        .collect()
+}
+
+/// Save agent to .claude/agents directory
+async fn save_agent_to_claude_directory(agent: &Agent) -> Result<(), String> {
+    let home_dir = dirs::home_dir()
+        .ok_or("Failed to get home directory")?;
+
+    let claude_agents_dir = home_dir.join(".claude").join("agents");
+
+    // Create .claude/agents directory if it doesn't exist
+    if !claude_agents_dir.exists() {
+        tokio::fs::create_dir_all(&claude_agents_dir)
+            .await
+            .map_err(|e| format!("Failed to create .claude/agents directory: {}", e))?;
+        info!("Created .claude/agents directory at: {:?}", claude_agents_dir);
+    }
+
+    // Create the agent export data
+    let export_data = AgentExport {
+        version: 1,
+        exported_at: chrono::Utc::now().to_rfc3339(),
+        agent: AgentData {
+            name: agent.name.clone(),
+            icon: agent.icon.clone(),
+            system_prompt: agent.system_prompt.clone(),
+            default_task: agent.default_task.clone(),
+            model: agent.model.clone(),
+            hooks: agent.hooks.clone(),
+        },
+    };
+
+    // Create filename from agent name
+    let safe_name = sanitize_filename(&agent.name);
+    let filename = format!("{}.opcode.json", safe_name);
+    let file_path = claude_agents_dir.join(&filename);
+
+    // Convert to JSON string
+    let json_content = serde_json::to_string_pretty(&export_data)
+        .map_err(|e| format!("Failed to serialize agent: {}", e))?;
+
+    // Write to file
+    tokio::fs::write(&file_path, json_content)
+        .await
+        .map_err(|e| format!("Failed to write agent file: {}", e))?;
+
+    info!("Saved agent '{}' to: {:?}", agent.name, file_path);
+
+    Ok(())
+}
+
+/// Delete agent from .claude/agents directory
+async fn delete_agent_from_claude_directory(agent_name: &str) -> Result<(), String> {
+    let home_dir = dirs::home_dir()
+        .ok_or("Failed to get home directory")?;
+
+    let claude_agents_dir = home_dir.join(".claude").join("agents");
+
+    if !claude_agents_dir.exists() {
+        // Directory doesn't exist, nothing to delete
+        return Ok(());
+    }
+
+    // Create filename from agent name
+    let safe_name = sanitize_filename(agent_name);
+    let filename = format!("{}.opcode.json", safe_name);
+    let file_path = claude_agents_dir.join(&filename);
+
+    if file_path.exists() {
+        tokio::fs::remove_file(&file_path)
+            .await
+            .map_err(|e| format!("Failed to delete agent file: {}", e))?;
+
+        info!("Deleted agent file '{}' from: {:?}", agent_name, file_path);
+    } else {
+        warn!("Agent file not found for deletion: {:?}", file_path);
+    }
+
+    Ok(())
+}
+
+/// Synchronize all existing agents to .claude/agents directory
+#[tauri::command]
+pub async fn sync_agents_to_claude_directory(db: State<'_, AgentDb>) -> Result<i32, String> {
+    let agents = list_agents(db).await?;
+    let mut synced_count = 0;
+
+    for agent in agents {
+        match save_agent_to_claude_directory(&agent).await {
+            Ok(()) => {
+                synced_count += 1;
+                info!("Synced agent '{}' to .claude/agents", agent.name);
+            }
+            Err(e) => {
+                warn!("Failed to sync agent '{}': {}", agent.name, e);
+            }
+        }
+    }
+
+    info!("Synchronized {} agents to .claude/agents directory", synced_count);
+    Ok(synced_count)
+}
 
 /// Real-time JSONL reading and processing functions
 impl AgentRunMetrics {
@@ -430,6 +541,9 @@ pub async fn create_agent(
         )
         .map_err(|e| e.to_string())?;
 
+    // Also save to .claude/agents directory
+    save_agent_to_claude_directory(&agent).await?;
+
     Ok(agent)
 }
 
@@ -451,12 +565,21 @@ pub async fn update_agent(
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     let model = model.unwrap_or_else(|| "sonnet".to_string());
 
+    // Get the old agent name for file cleanup if name changed
+    let old_name = conn
+        .query_row(
+            "SELECT name FROM agents WHERE id = ?1",
+            params![id],
+            |row| row.get::<_, String>(0),
+        )
+        .map_err(|e| e.to_string())?;
+
     // Build dynamic query based on provided parameters
     let mut query =
         "UPDATE agents SET name = ?1, icon = ?2, system_prompt = ?3, default_task = ?4, model = ?5, hooks = ?6"
             .to_string();
     let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = vec![
-        Box::new(name),
+        Box::new(name.clone()),
         Box::new(icon),
         Box::new(system_prompt),
         Box::new(default_task),
@@ -515,6 +638,17 @@ pub async fn update_agent(
         )
         .map_err(|e| e.to_string())?;
 
+    // Handle file system updates for .claude/agents directory
+    if old_name != name {
+        // Name changed: delete old file and create new one
+        let _ = delete_agent_from_claude_directory(&old_name).await;
+        save_agent_to_claude_directory(&agent).await?;
+        info!("Agent name changed from '{}' to '{}', updated file system", old_name, name);
+    } else {
+        // Name unchanged: just update the existing file
+        save_agent_to_claude_directory(&agent).await?;
+    }
+
     Ok(agent)
 }
 
@@ -523,8 +657,20 @@ pub async fn update_agent(
 pub async fn delete_agent(db: State<'_, AgentDb>, id: i64) -> Result<(), String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
 
+    // Get the agent first to obtain its name for file deletion
+    let agent_name = conn
+        .query_row(
+            "SELECT name FROM agents WHERE id = ?1",
+            params![id],
+            |row| row.get::<_, String>(0),
+        )
+        .map_err(|e| e.to_string())?;
+
     conn.execute("DELETE FROM agents WHERE id = ?1", params![id])
         .map_err(|e| e.to_string())?;
+
+    // Also delete from .claude/agents directory
+    delete_agent_from_claude_directory(&agent_name).await?;
 
     Ok(())
 }
@@ -1553,6 +1699,100 @@ pub async fn export_agent_to_file(
     Ok(())
 }
 
+/// Export agent as Markdown file to ~/.claude/agents directory
+#[tauri::command]
+pub async fn export_agent_to_claude_folder(db: State<'_, AgentDb>, id: i64) -> Result<String, String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+
+    // Fetch the agent
+    let agent = conn
+        .query_row(
+            "SELECT name, icon, system_prompt, default_task, model, hooks FROM agents WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?, // name
+                    row.get::<_, String>(1)?, // icon
+                    row.get::<_, String>(2)?, // system_prompt
+                    row.get::<_, Option<String>>(3)?, // default_task
+                    row.get::<_, String>(4)?, // model
+                    row.get::<_, Option<String>>(5)?, // hooks
+                ))
+            },
+        )
+        .map_err(|e| format!("Failed to fetch agent: {}", e))?;
+
+    let (name, icon, system_prompt, default_task, model, hooks) = agent;
+
+    // Get the user's home directory and create .claude/agents path
+    let home_dir = dirs::home_dir()
+        .ok_or_else(|| "Could not determine home directory".to_string())?;
+
+    let claude_agents_dir = home_dir.join(".claude").join("agents");
+
+    // Create the directory if it doesn't exist
+    std::fs::create_dir_all(&claude_agents_dir)
+        .map_err(|e| format!("Failed to create .claude/agents directory: {}", e))?;
+
+    // Create a safe filename from the agent name
+    let safe_filename = name
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect::<String>();
+
+    let file_path = claude_agents_dir.join(format!("{}.md", safe_filename));
+
+    // Generate the Markdown content
+    let mut markdown_content = String::new();
+
+    // Header with metadata
+    markdown_content.push_str(&format!("# {}\n\n", name));
+    markdown_content.push_str(&format!("**Icon:** {}\n", icon));
+    markdown_content.push_str(&format!("**Model:** {}\n", model));
+
+    if let Some(ref task) = default_task {
+        if !task.trim().is_empty() {
+            markdown_content.push_str(&format!("**Default Task:** {}\n", task));
+        }
+    }
+
+    markdown_content.push_str(&format!("**Created:** {}\n\n", chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC")));
+
+    // System prompt section
+    markdown_content.push_str("## System Prompt\n\n");
+    markdown_content.push_str(&system_prompt);
+    markdown_content.push_str("\n\n");
+
+    // Hooks section if present
+    if let Some(ref hooks_str) = hooks {
+        if !hooks_str.trim().is_empty() && hooks_str != "null" {
+            markdown_content.push_str("## Hooks Configuration\n\n");
+            markdown_content.push_str("```json\n");
+            // Try to pretty-print the JSON, fallback to raw string if parsing fails
+            match serde_json::from_str::<serde_json::Value>(hooks_str) {
+                Ok(parsed) => {
+                    match serde_json::to_string_pretty(&parsed) {
+                        Ok(pretty) => markdown_content.push_str(&pretty),
+                        Err(_) => markdown_content.push_str(hooks_str),
+                    }
+                },
+                Err(_) => markdown_content.push_str(hooks_str),
+            }
+            markdown_content.push_str("\n```\n\n");
+        }
+    }
+
+    // Footer with export info
+    markdown_content.push_str("---\n");
+    markdown_content.push_str(&format!("*Exported from opcode on {}*\n", chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC")));
+
+    // Write the file
+    std::fs::write(&file_path, markdown_content)
+        .map_err(|e| format!("Failed to write Markdown file: {}", e))?;
+
+    Ok(file_path.to_string_lossy().to_string())
+}
+
 /// Get the stored Claude binary path from settings
 #[tauri::command]
 pub async fn get_claude_binary_path(db: State<'_, AgentDb>) -> Result<Option<String>, String> {
@@ -1748,6 +1988,9 @@ pub async fn import_agent(db: State<'_, AgentDb>, json_data: String) -> Result<A
             },
         )
         .map_err(|e| format!("Failed to fetch created agent: {}", e))?;
+
+    // Also save imported agent to .claude/agents directory
+    save_agent_to_claude_directory(&agent).await?;
 
     Ok(agent)
 }
